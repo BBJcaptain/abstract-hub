@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xr56+OGWGxwXzCVc6G1fVeqg8nrma8ZX9to1eFQf/M4='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-XXehxYIojEwDUnUmx494s0dIF6LWECd//l6OhJ4x5Dg='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Abstract Hub</title>
@@ -1117,6 +1117,45 @@ img { display: block; max-width: 100%; }
 .geoblock-icon { width: 40px; height: 40px; color: var(--muted); }
 .geoblock h1 { font-family: var(--serif); font-size: 1.4rem; margin: 0; }
 .geoblock p { margin: 0; color: var(--muted); max-width: 32ch; }
+
+/* ---- Cyviation Archive: searchable full text sheet ---------------------- */
+.cyv-bar {
+  position: sticky;
+  top: -14px;
+  z-index: 2;
+  margin: 0 -20px 8px;
+  padding: 10px 20px 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line-2);
+}
+.cyv-q {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 11px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-2);
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px; /* 16px stops iOS zooming the page on focus */
+}
+.cyv-q:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cyv-chips { display: flex; gap: 8px; overflow-x: auto; padding: 8px 0 2px; scrollbar-width: none; }
+.cyv-chips::-webkit-scrollbar { display: none; }
+.cyv-count { font-size: 12.5px; color: var(--muted); margin: 6px 0 8px; font-variant-numeric: tabular-nums; }
+.cyv-item { border-bottom: 1px solid var(--line-2); }
+.cyv-sum { list-style: none; cursor: pointer; padding: 11px 0; }
+.cyv-sum::-webkit-details-marker { display: none; }
+.cyv-meta { font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.cyv-title { font-family: var(--serif); font-size: 1.02rem; line-height: 1.3; color: var(--ink); margin: 2px 0 3px; }
+.cyv-snip { font-size: 13px; line-height: 1.45; color: var(--muted); }
+.cyv-item[open] > .cyv-sum { padding-bottom: 6px; }
+.cyv-item mark { background: var(--accent-soft); color: var(--ink); border-radius: 3px; padding: 0 1px; }
+.cyv-item[open] .cyv-snip { display: none; }
+.cyv-body { padding: 4px 0 16px; }
+.cyv-sub { font-style: italic; color: var(--ink-2); margin: 0 0 6px; }
+.cyv-src { font-size: 12px; color: var(--muted); margin: 0 0 12px; word-break: break-all; }
+.cyv-more { margin-bottom: 8px; }
 </style>
 </head>
 <body>
@@ -1325,9 +1364,9 @@ img { display: block; max-width: 100%; }
 
 (() => {
   // ---- Build-injected constants (replaced by build-library.js) -----------
-  const APP_VERSION = '1.25';
+  const APP_VERSION = '1.26';
   const LIB_VERSION = '2026v17';
-  const BUILT_AT = '2026-12-02T03:29:01Z';
+  const BUILT_AT = '2026-12-19T15:04:54Z';
   const ENC_PATH = 'library.enc';
 
   const SVGNS = 'http://www.w3.org/2000/svg';
@@ -1952,6 +1991,237 @@ img { display: block; max-width: 100%; }
     renderChips();
   }
 
+  // ---- Cyviation Archive: full text search + reader ----------------------
+  // Third party full text of Cyviation's free public publications, kept for the
+  // owner's private research. It arrives inside the encrypted library only, is
+  // built from DOM text nodes only (no HTML strings), and links show as plain text.
+  // The pure search helpers sit between the markers so a Node test can load them.
+  // <cyv-search>
+  const cyvNorm = (s) => String(s || '').toLowerCase().replace(/[\u2018\u2019\u02bc]/g, "'").replace(/[\u201c\u201d]/g, '"');
+  const cyvCache = new WeakMap();
+
+  /** Strip the markdown markers that would pollute search and snippets. */
+  function cyvPlain(md) {
+    return String(md || '')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^[-*]\s+/gm, '')
+      .replace(/[*`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /** Cached lowercase haystacks per item: title and subtitle, body, plain body. */
+  function cyvHay(item) {
+    let h = cyvCache.get(item);
+    if (!h) {
+      const plain = cyvPlain(item.markdown);
+      h = { plain, head: cyvNorm(`${item.title} ${item.subtitle || ''}`), body: cyvNorm(plain) };
+      cyvCache.set(item, h);
+    }
+    return h;
+  }
+
+  /** Split a query into terms. "quoted phrases" stay together; everything else splits on spaces. */
+  function cyvTerms(q) {
+    const out = [];
+    const re = /"([^"]+)"|(\S+)/g;
+    let m;
+    const s = cyvNorm(q);
+    while ((m = re.exec(s)) !== null) {
+      const t = (m[1] !== undefined ? m[1] : m[2]).replace(/^"+|"+$/g, '').trim();
+      if (t) out.push(t);
+    }
+    return out.slice(0, 8);
+  }
+
+  function cyvCount(hay, term) {
+    let n = 0, i = hay.indexOf(term);
+    while (i !== -1 && n < 50) { n++; i = hay.indexOf(term, i + term.length); }
+    return n;
+  }
+
+  /** AND match across all terms. Title hits weigh more. No terms returns everything, newest first. */
+  function cyvSearch(items, q, source) {
+    const terms = cyvTerms(q);
+    const pool = source ? items.filter((it) => it.source === source) : items;
+    const byDate = (a, b) => String(b.item.date || '').localeCompare(String(a.item.date || ''));
+    if (!terms.length) return { terms, hits: pool.map((item) => ({ item, score: 0 })).sort(byDate) };
+    const hits = [];
+    for (const item of pool) {
+      const h = cyvHay(item);
+      let score = 0, ok = true;
+      for (const t of terms) {
+        const inHead = cyvCount(h.head, t);
+        const inBody = cyvCount(h.body, t);
+        if (!inHead && !inBody) { ok = false; break; }
+        score += inHead * 10 + inBody;
+      }
+      if (ok) hits.push({ item, score });
+    }
+    hits.sort((a, b) => b.score - a.score || byDate(a, b));
+    return { terms, hits };
+  }
+
+  /** A readable window of plain text around the first match, and where the terms sit in it. */
+  function cyvSnippet(item, terms, width) {
+    const w = width || 180;
+    const h = cyvHay(item);
+    const plain = h.plain;
+    const sameLen = h.body.length === plain.length;
+    let at = -1;
+    if (terms.length && sameLen) {
+      for (const t of terms) { const i = h.body.indexOf(t); if (i !== -1 && (at === -1 || i < at)) at = i; }
+    }
+    const start = at === -1 ? 0 : Math.max(0, at - Math.floor(w / 3));
+    let text = plain.slice(start, start + w);
+    if (start > 0) text = '\u2026' + text;
+    if (start + w < plain.length) text += '\u2026';
+    return { text, ranges: cyvRanges(text, terms) };
+  }
+
+  /** Non overlapping [start, end) ranges of every term in a string, sorted. */
+  function cyvRanges(text, terms) {
+    const n = cyvNorm(text);
+    if (n.length !== text.length) return [];
+    const raw = [];
+    for (const t of terms) {
+      let i = n.indexOf(t);
+      while (i !== -1) { raw.push([i, i + t.length]); i = n.indexOf(t, i + t.length); }
+    }
+    raw.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+    const out = [];
+    for (const r of raw) {
+      const last = out[out.length - 1];
+      if (last && r[0] < last[1]) { if (r[1] > last[1]) last[1] = r[1]; } else out.push([r[0], r[1]]);
+    }
+    return out;
+  }
+  // </cyv-search>
+
+  const cyvFmtDate = (iso) => {
+    const d = new Date(`${iso}T00:00:00`);
+    return isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  };
+
+  /** Append text with <mark> around the given ranges. Text nodes only. */
+  function cyvAppendMarked(parent, text, ranges) {
+    let at = 0;
+    for (const [a, b] of ranges) {
+      if (a > at) parent.appendChild(document.createTextNode(text.slice(at, a)));
+      parent.appendChild(el('mark', null, text.slice(a, b)));
+      at = b;
+    }
+    if (at < text.length) parent.appendChild(document.createTextNode(text.slice(at)));
+  }
+
+  function cyvDateLabel(item) {
+    if (!item.date) return 'Undated';
+    return item.approx ? `\u2248 ${cyvFmtDate(item.date)}` : cyvFmtDate(item.date);
+  }
+
+  function openCyviationArchive(body) {
+    const arc = S.library && S.library.pages && S.library.pages.cyviation_archive;
+    const items = (arc && Array.isArray(arc.items)) ? arc.items : [];
+    if (!items.length) { body.appendChild(el('p', 'muted', 'The Cyviation archive is empty.')); return; }
+
+    const PAGE = 40;
+    const state = { q: '', source: '', shown: PAGE };
+    const nf = new Intl.NumberFormat('en-GB');
+
+    body.appendChild(el('div', 'page-age', `${nf.format(arc.count || items.length)} items \u00b7 ${nf.format(arc.words || 0)} words \u00b7 full text \u00b7 private research copy`));
+
+    const bar = el('div', 'cyv-bar');
+    const input = document.createElement('input');
+    input.type = 'search';
+    input.className = 'cyv-q';
+    input.placeholder = 'Search the full text. "Quotes" keep a phrase together.';
+    input.setAttribute('aria-label', 'Search the Cyviation archive');
+    input.autocomplete = 'off';
+    input.autocapitalize = 'off';
+    input.spellcheck = false;
+    bar.appendChild(input);
+    const chips = el('div', 'cyv-chips');
+    const sources = ['All', ...Object.keys(arc.bySource || {})];
+    const chipEls = sources.map((name) => {
+      const c = el('button', `chip${name === 'All' ? ' on' : ''}`, name === 'All' ? 'All' : `${name} ${arc.bySource[name]}`);
+      c.addEventListener('click', () => {
+        state.source = name === 'All' ? '' : name;
+        state.shown = PAGE;
+        chipEls.forEach((x, i) => x.classList.toggle('on', sources[i] === name));
+        render();
+      });
+      chips.appendChild(c);
+      return c;
+    });
+    bar.appendChild(chips);
+    body.appendChild(bar);
+
+    const count = el('div', 'cyv-count');
+    const list = el('div', 'cyv-list');
+    body.appendChild(count);
+    body.appendChild(list);
+
+    function renderOpen(det, item, terms) {
+      const box = el('div', 'cyv-body');
+      if (item.subtitle) box.appendChild(el('p', 'cyv-sub', item.subtitle));
+      const meta = [];
+      if (item.url) meta.push(`Source: ${item.url}`);
+      else if (item.ageLabel) meta.push(`LinkedIn post, ${item.ageLabel} old when captured`);
+      meta.push(`${nf.format(item.words)} words`);
+      box.appendChild(el('p', 'cyv-src', meta.join(' \u00b7 ')));
+      const wrap = el('div', 'mdpage');
+      renderMarkdownInto(wrap, item.markdown);
+      box.appendChild(wrap);
+      det.appendChild(box);
+    }
+
+    function row(hit, terms) {
+      const item = hit.item;
+      const det = document.createElement('details');
+      det.className = 'cyv-item';
+      const sum = document.createElement('summary');
+      sum.className = 'cyv-sum';
+      sum.appendChild(el('div', 'cyv-meta', `${cyvDateLabel(item)} \u00b7 ${item.source}`));
+      const t = el('div', 'cyv-title');
+      cyvAppendMarked(t, item.title, cyvRanges(item.title, terms));
+      sum.appendChild(t);
+      const snip = cyvSnippet(item, terms);
+      if (snip.text) {
+        const s = el('div', 'cyv-snip');
+        cyvAppendMarked(s, snip.text, snip.ranges);
+        sum.appendChild(s);
+      }
+      det.appendChild(sum);
+      let done = false;
+      det.addEventListener('toggle', () => { if (det.open && !done) { done = true; renderOpen(det, item, terms); } });
+      return det;
+    }
+
+    function render() {
+      const { terms, hits } = cyvSearch(items, state.q, state.source);
+      clear(list);
+      count.textContent = terms.length
+        ? `${nf.format(hits.length)} ${hits.length === 1 ? 'match' : 'matches'}`
+        : `${nf.format(hits.length)} ${hits.length === 1 ? 'item' : 'items'}, newest first`;
+      if (!hits.length) { list.appendChild(el('p', 'muted', 'Nothing matches. Try fewer or shorter words.')); return; }
+      const slice = hits.slice(0, state.shown);
+      for (const h of slice) list.appendChild(row(h, terms));
+      if (hits.length > slice.length) {
+        const more = el('button', 'btn cyv-more', `Show more (${nf.format(hits.length - slice.length)} left)`);
+        more.addEventListener('click', () => { state.shown += PAGE; render(); });
+        list.appendChild(more);
+      }
+    }
+
+    let timer = null;
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { state.q = input.value; state.shown = PAGE; render(); }, 180);
+    });
+    render();
+  }
+
   const byCountThenName = (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]);
 
   function renderChips() {
@@ -2009,6 +2279,16 @@ img { display: block; max-width: 100%; }
       }
     }));
     row.appendChild(sky);
+
+    // Cyviation Archive: full text of Cyviation's publications, searchable.
+    // Only shown when the build bundled the archive.
+    const cyvPage = S.library && S.library.pages && S.library.pages.cyviation_archive;
+    if (cyvPage && Array.isArray(cyvPage.items) && cyvPage.items.length) {
+      const cyv = el('button', 'chip skyray-chip');
+      cyv.appendChild(document.createTextNode('Cyviation Archive'));
+      cyv.addEventListener('click', () => openSheet('Cyviation Archive', openCyviationArchive));
+      row.appendChild(cyv);
+    }
 
     const TYPE_LABELS = { BOOK: 'Books', REPORT: 'Reports', RESEARCH: 'Research' };
     for (const [type, count] of [...facets.types.entries()].sort(byCountThenName)) {

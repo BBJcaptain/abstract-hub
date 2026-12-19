@@ -16,8 +16,8 @@
     { "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
     { "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ],
-  "app_version": "1.25",
+  "app_version": "1.26",
   "lib_version": "2026v17",
-  "built_at": "2026-12-02T03:29:01Z",
-  "library_sha256": "0be8141c2ff198e697dc011a4cffb8101d823cbba92e36a38a0d4c9a2e007e9e"
+  "built_at": "2026-12-19T15:04:54Z",
+  "library_sha256": "2fe6274773578c3e73a8c189ba4cd9bce59a140e7761fd437caa02bc4e7a6b21"
 }
