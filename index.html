@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-XXehxYIojEwDUnUmx494s0dIF6LWECd//l6OhJ4x5Dg='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-UvNsUaSDxpa5kGuqZ0jHNyvMMievpybm54vGmz+OU9I='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Abstract Hub</title>
@@ -1095,6 +1095,9 @@ img { display: block; max-width: 100%; }
 
 /* Full-screen toggle for the overlays (sheets + reader). */
 .sheet.full { max-height: 100svh; height: 100svh; border-radius: 0; }
+/* Full screen on a tablet in standalone mode: the status bar overlaps the top of
+   the page, so keep the header and its buttons clear of it. */
+.sheet.full { padding-top: max(var(--safe-t), 24px); }
 .sheet.full .report-frame { height: calc(100svh - 140px); }
 #reader.full .doc, #reader.full .reader-bar-row { max-width: 100%; }
 @media (min-width: 700px) {
@@ -1156,6 +1159,15 @@ img { display: block; max-width: 100%; }
 .cyv-sub { font-style: italic; color: var(--ink-2); margin: 0 0 6px; }
 .cyv-src { font-size: 12px; color: var(--muted); margin: 0 0 12px; word-break: break-all; }
 .cyv-more { margin-bottom: 8px; }
+
+/* Cyviation archive: sticky fold control and inline full stories. */
+.cyv-fold { position: sticky; top: 0; z-index: 2; display: flex; justify-content: flex-end; padding: 6px 0; background: var(--surface); }
+.cyv-fold-btn { min-height: 44px; padding: 8px 16px; font-size: 14px; }
+.cyv-story { margin: 6px 0 22px; }
+.cyv-story-btn { min-height: 44px; padding: 8px 16px; font-size: 14px; }
+.cyv-story-body { margin-top: 12px; padding-left: 14px; border-left: 3px solid var(--accent); }
+.cyv-story-body[hidden] { display: none; }
+.cyv-story-title { font-size: 16px; font-weight: 640; margin: 0 0 6px; }
 </style>
 </head>
 <body>
@@ -1364,9 +1376,9 @@ img { display: block; max-width: 100%; }
 
 (() => {
   // ---- Build-injected constants (replaced by build-library.js) -----------
-  const APP_VERSION = '1.26';
-  const LIB_VERSION = '2026v17';
-  const BUILT_AT = '2026-12-19T15:04:54Z';
+  const APP_VERSION = '1.27';
+  const LIB_VERSION = '2026v18';
+  const BUILT_AT = '2026-12-20T08:29:16Z';
   const ENC_PATH = 'library.enc';
 
   const SVGNS = 'http://www.w3.org/2000/svg';
@@ -2097,6 +2109,60 @@ img { display: block; max-width: 100%; }
     }
     return out;
   }
+
+  /** Slug of a Substack post URL ("" when it is not one). */
+  function cyvSlug(url) {
+    const m = /^https?:\/\/[^/]+\/p\/([^/?#]+)/i.exec(String(url || ''));
+    return m ? m[1].toLowerCase() : '';
+  }
+  const cyvTitleKey = (s) => cyvNorm(s).replace(/[^a-z0-9]+/g, ' ').trim();
+  const cyvRefMaps = new WeakMap();
+  function cyvRefMap(items) {
+    let m = cyvRefMaps.get(items);
+    if (!m) {
+      m = { slug: new Map(), title: new Map() };
+      for (const it of items) {
+        const sl = cyvSlug(it.url);
+        if (sl && !m.slug.has(sl)) m.slug.set(sl, it);
+        if (it.source === 'Substack') {
+          const k = cyvTitleKey(it.title);
+          if (k && !m.title.has(k)) m.title.set(k, it);
+        }
+      }
+      cyvRefMaps.set(items, m);
+    }
+    return m;
+  }
+
+  /**
+   * Split a weekly issue at each "Read Full Story" link. Every part is
+   * { text, ref }: the teaser text before the link, and the archived story the
+   * link points to (null when that story is not in the archive). The link is
+   * matched by its post slug first, then by the heading above it. The last part
+   * is the tail after the final link and always has ref null.
+   */
+  function cyvSplitStories(markdown, items) {
+    const md = String(markdown || '');
+    const maps = cyvRefMap(items);
+    const re = /\[(?:Read Full Story|Read the Full Story|Read More)\]\((https?:\/\/[^)\s]+)\)/gi;
+    const parts = [];
+    let last = 0;
+    let m;
+    while ((m = re.exec(md))) {
+      const text = md.slice(last, m.index);
+      let ref = maps.slug.get(cyvSlug(m[1])) || null;
+      if (!ref) {
+        const heads = text.match(/^(?:#{1,6}\s+.+|[-*]\s+\*\*.+?\*\*.*)$/gm);
+        const h = heads ? heads[heads.length - 1] : '';
+        const t = cyvTitleKey(h.replace(/^(?:#{1,6}|[-*])\s+/, '').replace(/\*\*/g, ''));
+        ref = (t && maps.title.get(t)) || null;
+      }
+      parts.push({ text, ref, link: true });
+      last = m.index + m[0].length;
+    }
+    parts.push({ text: md.slice(last), ref: null, link: false });
+    return parts;
+  }
   // </cyv-search>
 
   const cyvFmtDate = (iso) => {
@@ -2121,9 +2187,18 @@ img { display: block; max-width: 100%; }
   }
 
   function openCyviationArchive(body) {
-    const arc = S.library && S.library.pages && S.library.pages.cyviation_archive;
+    openFullTextArchive(body, { page: 'cyviation_archive', name: 'Cyviation', ariaLabel: 'Search the Cyviation archive' });
+  }
+
+  function openDyamiArchive(body) {
+    openFullTextArchive(body, { page: 'dyami_archive', name: 'Dyami', ariaLabel: 'Search the Dyami archive' });
+  }
+
+  /** One reader for every full text archive panel: search, source chips, open an item to read it all. */
+  function openFullTextArchive(body, cfg) {
+    const arc = S.library && S.library.pages && S.library.pages[cfg.page];
     const items = (arc && Array.isArray(arc.items)) ? arc.items : [];
-    if (!items.length) { body.appendChild(el('p', 'muted', 'The Cyviation archive is empty.')); return; }
+    if (!items.length) { body.appendChild(el('p', 'muted', `The ${cfg.name} archive is empty.`)); return; }
 
     const PAGE = 40;
     const state = { q: '', source: '', shown: PAGE };
@@ -2136,13 +2211,14 @@ img { display: block; max-width: 100%; }
     input.type = 'search';
     input.className = 'cyv-q';
     input.placeholder = 'Search the full text. "Quotes" keep a phrase together.';
-    input.setAttribute('aria-label', 'Search the Cyviation archive');
+    input.setAttribute('aria-label', cfg.ariaLabel);
     input.autocomplete = 'off';
     input.autocapitalize = 'off';
     input.spellcheck = false;
     bar.appendChild(input);
     const chips = el('div', 'cyv-chips');
-    const sources = ['All', ...Object.keys(arc.bySource || {})];
+    // Year chips (Dyami) run newest first; named sources keep their order.
+    const sources = ['All', ...Object.keys(arc.bySource || {}).sort((a, b) => (/^\d+$/.test(a) && /^\d+$/.test(b) ? Number(b) - Number(a) : 0))];
     const chipEls = sources.map((name) => {
       const c = el('button', `chip${name === 'All' ? ' on' : ''}`, name === 'All' ? 'All' : `${name} ${arc.bySource[name]}`);
       c.addEventListener('click', () => {
@@ -2164,16 +2240,66 @@ img { display: block; max-width: 100%; }
 
     function renderOpen(det, item, terms) {
       const box = el('div', 'cyv-body');
+      // Sticky control so a long item can always be folded away again, also on a
+      // tablet where the sheet fills the screen.
+      const fold = el('div', 'cyv-fold');
+      const foldBtn = el('button', 'btn cyv-fold-btn', 'Close this item');
+      foldBtn.type = 'button';
+      foldBtn.addEventListener('click', () => {
+        det.open = false;
+        det.scrollIntoView({ block: 'nearest' });
+      });
+      fold.appendChild(foldBtn);
+      box.appendChild(fold);
       if (item.subtitle) box.appendChild(el('p', 'cyv-sub', item.subtitle));
       const meta = [];
+      if (item.author && item.tag) meta.push(`By ${item.author}`);
       if (item.url) meta.push(`Source: ${item.url}`);
       else if (item.ageLabel) meta.push(`LinkedIn post, ${item.ageLabel} old when captured`);
       meta.push(`${nf.format(item.words)} words`);
       box.appendChild(el('p', 'cyv-src', meta.join(' \u00b7 ')));
-      const wrap = el('div', 'mdpage');
-      renderMarkdownInto(wrap, item.markdown);
-      box.appendChild(wrap);
+      for (const part of cyvSplitStories(item.markdown, items)) {
+        if (part.text.trim()) {
+          const wrap = el('div', 'mdpage');
+          renderMarkdownInto(wrap, part.text);
+          box.appendChild(wrap);
+        }
+        if (part.ref) box.appendChild(storyToggle(part.ref));
+        else if (part.link) box.appendChild(el('p', 'cyv-src', 'The full story is not in the archive.'));
+      }
       det.appendChild(box);
+    }
+
+    /** "Read full story" button: opens the archived post right under its teaser. */
+    function storyToggle(ref) {
+      const wrap = el('div', 'cyv-story');
+      const label = `Read full story \u00b7 ${nf.format(ref.words)} words`;
+      const btn = el('button', 'btn cyv-story-btn', label);
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', 'false');
+      const holder = el('div', 'cyv-story-body');
+      holder.hidden = true;
+      let built = false;
+      btn.addEventListener('click', () => {
+        const open = holder.hidden;
+        if (open && !built) {
+          built = true;
+          holder.appendChild(el('h4', 'cyv-story-title', ref.title));
+          const meta = [];
+          if (ref.date) meta.push(ref.date);
+          if (ref.url) meta.push(`Source: ${ref.url}`);
+          if (meta.length) holder.appendChild(el('p', 'cyv-src', meta.join(' \u00b7 ')));
+          const md = el('div', 'mdpage');
+          renderMarkdownInto(md, ref.markdown);
+          holder.appendChild(md);
+        }
+        holder.hidden = !open;
+        btn.setAttribute('aria-expanded', String(open));
+        btn.textContent = open ? 'Hide full story' : label;
+      });
+      wrap.appendChild(btn);
+      wrap.appendChild(holder);
+      return wrap;
     }
 
     function row(hit, terms) {
@@ -2182,7 +2308,7 @@ img { display: block; max-width: 100%; }
       det.className = 'cyv-item';
       const sum = document.createElement('summary');
       sum.className = 'cyv-sum';
-      sum.appendChild(el('div', 'cyv-meta', `${cyvDateLabel(item)} \u00b7 ${item.source}`));
+      sum.appendChild(el('div', 'cyv-meta', `${cyvDateLabel(item)} \u00b7 ${item.tag || item.source}`));
       const t = el('div', 'cyv-title');
       cyvAppendMarked(t, item.title, cyvRanges(item.title, terms));
       sum.appendChild(t);
@@ -2288,6 +2414,15 @@ img { display: block; max-width: 100%; }
       cyv.appendChild(document.createTextNode('Cyviation Archive'));
       cyv.addEventListener('click', () => openSheet('Cyviation Archive', openCyviationArchive));
       row.appendChild(cyv);
+    }
+
+    // Dyami Archive: full text of Dyami's intelligence briefs and reports.
+    const dyaPage = S.library && S.library.pages && S.library.pages.dyami_archive;
+    if (dyaPage && Array.isArray(dyaPage.items) && dyaPage.items.length) {
+      const dya = el('button', 'chip skyray-chip');
+      dya.appendChild(document.createTextNode('Dyami Archive'));
+      dya.addEventListener('click', () => openSheet('Dyami Archive', openDyamiArchive));
+      row.appendChild(dya);
     }
 
     const TYPE_LABELS = { BOOK: 'Books', REPORT: 'Reports', RESEARCH: 'Research' };
