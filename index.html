@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-X8YDjk2ANFASPcTObi3J27CAlzVyjH9xQcWX5bvRkyw='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-tF1f4z5xfn77aXtsC4LX2VwWHf+TIEvBtG5tYYImAi8='; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https://api.country.is; frame-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Abstract Hub</title>
@@ -1368,7 +1368,7 @@ img { display: block; max-width: 100%; }
    2. No network destination other than same-origin relative paths. The CSP
       pins connect-src to 'self'; there is nothing to exfiltrate to.
    3. Plaintext lives in RAM only. It is dropped on lock, on inactivity
-      timeout, and on page hide. Only ciphertext is persisted.
+      timeout, and after a minute in the background. Only ciphertext persists.
    4. The passphrase is held for the session so a library update can be
       re-derived; it is zeroed on lock along with everything else.
    ========================================================================== */
@@ -1376,13 +1376,15 @@ img { display: block; max-width: 100%; }
 
 (() => {
   // ---- Build-injected constants (replaced by build-library.js) -----------
-  const APP_VERSION = '1.28';
-  const LIB_VERSION = '2026v19';
-  const BUILT_AT = '2026-12-21T02:21:36Z';
+  const APP_VERSION = '1.29';
+  const LIB_VERSION = '2026v20';
+  const BUILT_AT = '2026-12-22T02:57:25Z';
   const ENC_PATH = 'library.enc';
 
   const SVGNS = 'http://www.w3.org/2000/svg';
   const AUTO_LOCK_MS = 15 * 60 * 1000;
+  // Away from the app for longer than this: lock on return.
+  const AWAY_LOCK_MS = 60 * 1000;
 
   // ---- Geofence (defence-in-depth layer) ---------------------------------
   // The library is already AES-256 encrypted and needs the passphrase, so this
@@ -1396,8 +1398,8 @@ img { display: block; max-width: 100%; }
     endpoint: 'https://api.country.is/',
     timeoutMs: 1500,
     // ISO 3166-1 alpha-2. Explicit list; extend as policy requires.
-    // RU Russia · BY Belarus · CN China · IR Iran · PK Pakistan · NG Nigeria · IN India · MA Morocco
-    blocked: ['RU', 'BY', 'CN', 'IR', 'PK', 'NG', 'IN', 'MA'],
+    // RU Russia · BY Belarus · CN China · IR Iran · PK Pakistan · NG Nigeria
+    blocked: ['RU', 'BY', 'CN', 'IR', 'PK', 'NG'],
   };
 
   // Fixed PRF input. Any constant works; it only needs to be stable so the
@@ -1769,19 +1771,59 @@ img { display: block; max-width: 100%; }
     }
   }
 
-  /**
-   * Return the ciphertext, preferring the cached copy so a cold offline launch
-   * is instant. Refresh happens separately, after unlock.
-   */
-  async function loadCiphertext() {
-    const cached = await idbGet(BLOB_KEY).catch(() => null);
-    if (cached?.bytes) return { bytes: new Uint8Array(cached.bytes), etag: cached.etag, fromCache: true };
+  // BLOB_KEY holds the last copy that decrypted. A download waits in
+  // PENDING_KEY and replaces it only once it has decrypted too.
+  const PENDING_KEY = 'pending';
 
-    const res = await fetch(ENC_PATH, { cache: 'no-store' });
+  /** Download the library; null when the server says nothing changed. */
+  async function downloadCiphertext(etag) {
+    const res = await fetch(ENC_PATH, {
+      cache: 'no-store', headers: etag ? { 'If-None-Match': etag } : undefined,
+    });
+    if (res.status === 304) return null;
     if (!res.ok) throw new Error(`Could not download the library (HTTP ${res.status}).`);
     const bytes = new Uint8Array(await res.arrayBuffer());
-    await idbSet(BLOB_KEY, { bytes, etag: res.headers.get('etag'), at: Date.now() }).catch(() => {});
-    return { bytes, etag: res.headers.get('etag'), fromCache: false };
+    parseHeader(bytes); // reject anything that is not a library container
+    return { bytes, etag: res.headers.get('etag'), at: Date.now() };
+  }
+
+  async function promoteCiphertext(record) {
+    try {
+      await idbSet(BLOB_KEY, record);
+      await idbDel(PENDING_KEY);
+    } catch { /* storage unavailable: the next launch downloads again */ }
+  }
+
+  /**
+   * Open the newest library that decrypts: the pending download first, then
+   * the last good copy, then the network. `skippedUpdate` is true when a
+   * download was waiting but could not be opened.
+   */
+  async function openLibrary(passphrase, onProgress) {
+    const read = (key) => idbGet(key).catch(() => null);
+    const pending = await read(PENDING_KEY);
+    let failure = null;
+
+    if (pending?.bytes) {
+      try {
+        const opened = await openContainer(new Uint8Array(pending.bytes), passphrase, onProgress);
+        await promoteCiphertext(pending);
+        return { ...opened, skippedUpdate: false };
+      } catch (err) { failure = err; }
+    }
+
+    const good = await read(BLOB_KEY);
+    if (good?.bytes) {
+      const opened = await openContainer(new Uint8Array(good.bytes), passphrase, onProgress);
+      return { ...opened, skippedUpdate: failure !== null };
+    }
+    if (failure) throw failure;
+
+    const fresh = await downloadCiphertext();
+    if (!fresh) throw new Error('Could not download the library.');
+    const opened = await openContainer(fresh.bytes, passphrase, onProgress);
+    await promoteCiphertext(fresh);
+    return { ...opened, skippedUpdate: false };
   }
 
   /**
@@ -1791,16 +1833,16 @@ img { display: block; max-width: 100%; }
    */
   let bootRefresh = null;
 
-  /** Conditional re-download; returns fresh bytes only when the blob changed. */
+  /** Conditional re-download; returns the new record only when it changed. */
   async function refreshCiphertext() {
-    const cached = await idbGet(BLOB_KEY).catch(() => null);
-    const headers = cached?.etag ? { 'If-None-Match': cached.etag } : undefined;
-    const res = await fetch(ENC_PATH, { cache: 'no-store', headers });
-    if (res.status === 304) return null;
-    if (!res.ok) throw new Error(`Refresh failed (HTTP ${res.status}).`);
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    await idbSet(BLOB_KEY, { bytes, etag: res.headers.get('etag'), at: Date.now() }).catch(() => {});
-    return bytes;
+    const good = await idbGet(BLOB_KEY).catch(() => null);
+    const fresh = await downloadCiphertext(good?.etag);
+    if (!fresh) {
+      await idbDel(PENDING_KEY).catch(() => {}); // server is back on the good copy
+      return null;
+    }
+    await idbSet(PENDING_KEY, fresh).catch(() => {});
+    return fresh;
   }
 
   // =========================================================================
@@ -1847,8 +1889,7 @@ img { display: block; max-width: 100%; }
         await Promise.race([bootRefresh, new Promise((r) => setTimeout(r, 2500))]);
       }
 
-      const { bytes } = await loadCiphertext();
-      const { index, blobRegion } = await openContainer(bytes, passphrase, setBusy);
+      const { index, blobRegion, skippedUpdate } = await openLibrary(passphrase, setBusy);
 
       setBusy('Preparing…');
       mountLibrary(index, blobRegion);
@@ -1873,6 +1914,10 @@ img { display: block; max-width: 100%; }
       pwInput.value = '';
       setMsg('', '');
       showApp();
+
+      if (skippedUpdate) {
+        banner('warn', 'A newer download would not open, so this is your last good copy. If you changed your passphrase, lock and type the new one.');
+      }
 
       if (enrolment?.ok) {
         banner('good', 'Face ID unlock is on for this device.');
@@ -1928,10 +1973,29 @@ img { display: block; max-width: 100%; }
     detectBiometric();
   }
 
+  // iOS can suspend timers in the background, so also compare wall-clock times.
+  let lastActivity = Date.now();
+  let hiddenAt = null;
+
+  function lockIfStale() {
+    const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+    hiddenAt = null;
+    if (!S.library) return;
+    if (away >= AWAY_LOCK_MS) lock('Locked because you were away from the app.');
+    else if (Date.now() - lastActivity >= AUTO_LOCK_MS) lock('Locked automatically after 15 minutes of inactivity.');
+    else armTimer(AUTO_LOCK_MS - (Date.now() - lastActivity));
+  }
+
+  function armTimer(ms) {
+    clearTimeout(S.lockTimer);
+    S.lockTimer = setTimeout(() => lock('Locked automatically after 15 minutes of inactivity.'), ms);
+  }
+
   function armAutoLock() {
+    lastActivity = Date.now();
     clearTimeout(S.lockTimer);
     if (!S.library) return;
-    S.lockTimer = setTimeout(() => lock('Locked automatically after 15 minutes of inactivity.'), AUTO_LOCK_MS);
+    armTimer(AUTO_LOCK_MS);
   }
 
   async function detectBiometric() {
@@ -2018,6 +2082,7 @@ img { display: block; max-width: 100%; }
       .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/^#{1,6}\s+/gm, '')
       .replace(/^[-*]\s+/gm, '')
+      .replace(/^>\s?/gm, '')
       .replace(/[*`]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -2163,6 +2228,59 @@ img { display: block; max-width: 100%; }
     parts.push({ text: md.slice(last), ref: null, link: false });
     return parts;
   }
+
+  const cyvWords = (md) => { const t = cyvPlain(md); return t ? t.split(' ').length : 0; };
+
+  /** Quotes page: one item per source entry, grouped by its numbered topic. */
+  function cyvSplitQuotes(markdown) {
+    const items = [];
+    const bySource = {};
+    let topic = '', cur = null;
+    const close = () => {
+      if (cur) {
+        cur.markdown = cur.lines.join('\n').trim();
+        delete cur.lines;
+        cur.words = cyvWords(cur.markdown);
+        items.push(cur);
+        bySource[cur.source] = (bySource[cur.source] || 0) + 1;
+      }
+      cur = null;
+    };
+    for (const line of String(markdown || '').replace(/\r\n?/g, '\n').split('\n')) {
+      let m;
+      if ((m = /^##\s+(?:\d+\.\s+)?(.+)$/.exec(line))) { close(); topic = m[1].trim(); }
+      else if (topic && (m = /^\*\*(.+?)\*\*\s+\u2014\s+(.+)$/.exec(line))) {
+        close();
+        // Author and date are part of the searchable heading (subtitle).
+        cur = { title: m[1], subtitle: m[2], label: m[2], source: topic, date: '', lines: [] };
+      } else if (cur && !/^---+\s*$/.test(line)) cur.lines.push(line);
+    }
+    close();
+    return { items, bySource };
+  }
+
+  /** Any other page: one item per ## or ### section; ### items carry their parent heading. */
+  function cyvSplitSections(markdown, opts) {
+    const o = opts || {};
+    const items = [];
+    let parent = '', cur = { title: 'Overview', tag: '', lines: [] };
+    const close = () => {
+      const md = cur.lines.join('\n').trim();
+      if (md.replace(/^(#\s.*|---+)$/gm, '').trim()) {
+        items.push({ title: cur.title, tag: cur.tag, source: o.source || '', date: o.date || '', label: o.label || '', markdown: md, words: cyvWords(md) });
+      }
+    };
+    for (const line of String(markdown || '').replace(/\r\n?/g, '\n').split('\n')) {
+      const m = /^(##|###)\s+(.+)$/.exec(line);
+      if (!m) { cur.lines.push(line); continue; }
+      close();
+      const title = m[2].trim();
+      if (m[1] === '##') { parent = title; cur = { title, tag: '', lines: [] }; }
+      else cur = { title, tag: parent, lines: [] };
+    }
+    close();
+    return items;
+  }
   // </cyv-search>
 
   const cyvFmtDate = (iso) => {
@@ -2194,9 +2312,75 @@ img { display: block; max-width: 100%; }
     openFullTextArchive(body, { page: 'dyami_archive', name: 'Dyami', ariaLabel: 'Search the Dyami archive' });
   }
 
+  const cyvArc = (items, bySource) => ({ items, bySource, count: items.length, words: items.reduce((n, it) => n + it.words, 0) });
+
+  const cyvRelAge = (iso) => {
+    const days = Math.floor((Date.now() - new Date(iso + 'T00:00:00').getTime()) / 86400000);
+    if (isNaN(days)) return '';
+    if (days <= 0) return 'today';
+    if (days === 1) return 'yesterday';
+    if (days < 45) return `${days} days ago`;
+    const months = Math.round(days / 30.44);
+    if (months < 18) return `${months} months ago`;
+    return `${Math.round(days / 365.25)} years ago`;
+  };
+
+  /** "Information dated ..." line for a single page panel. */
+  const cyvPageAge = (page) => (page && page.date ? `Information dated ${cyvFmtDate(page.date)} \u00b7 ${cyvRelAge(page.date)}` : '');
+
+  /** Plain rendering, kept as the fallback when a page has no sections to split. */
+  function renderPage(body, page) {
+    const age = cyvPageAge(page);
+    if (age) body.appendChild(el('div', 'page-age', age));
+    const wrap = el('div', 'mdpage');
+    renderMarkdownInto(wrap, page && page.markdown);
+    body.appendChild(wrap);
+  }
+
+  function openQuotes(body) {
+    const page = S.library && S.library.pages && S.library.pages.quotes;
+    const { items, bySource } = cyvSplitQuotes(page && page.markdown);
+    if (!items.length) { renderPage(body, page); return; }
+    const nf = new Intl.NumberFormat('en-GB');
+    openFullTextArchive(body, {
+      arc: cyvArc(items, bySource), ariaLabel: 'Search the quotes',
+      header: [`${nf.format(items.length)} sources`, cyvPageAge(page)].filter(Boolean).join(' \u00b7 '),
+      order: 'by topic',
+    });
+  }
+
+  function openRadar(body) {
+    const pages = (S.library && S.library.pages) || {};
+    const weeks = Array.isArray(pages.research) && pages.research.length ? pages.research : null;
+    const items = [];
+    const bySource = {};
+    for (const e of weeks || [pages.summary || {}]) {
+      const week = e.label || e.date || '';
+      const part = cyvSplitSections(e.markdown, { source: weeks ? week : '', date: e.date, label: week });
+      if (weeks && part.length) bySource[week] = part.length;
+      items.push(...part);
+    }
+    if (!items.length) { renderPage(body, pages.summary); return; }
+    let header = '';
+    const e0 = weeks && weeks[0];
+    if (e0 && e0.date) {
+      const days = Math.floor((Date.now() - new Date(`${e0.date}T00:00:00`).getTime()) / 86400000);
+      const rel = days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
+      header = `Latest radar ${e0.label} \u00b7 ${rel}`;
+    } else header = cyvPageAge(pages.summary);
+    openFullTextArchive(body, { arc: cyvArc(items, bySource), ariaLabel: 'Search the Research Radar', header, order: 'newest first' });
+  }
+
+  function openReputation(body) {
+    const page = S.library && S.library.pages && S.library.pages.reputation;
+    const items = cyvSplitSections(page && page.markdown, { date: page && page.date });
+    if (!items.length) { renderPage(body, page); return; }
+    openFullTextArchive(body, { arc: cyvArc(items, {}), ariaLabel: 'Search the reputation scan', header: cyvPageAge(page), order: 'in report order' });
+  }
+
   /** One reader for every full text archive panel: search, source chips, open an item to read it all. */
   function openFullTextArchive(body, cfg) {
-    const arc = S.library && S.library.pages && S.library.pages[cfg.page];
+    const arc = cfg.arc || (S.library && S.library.pages && S.library.pages[cfg.page]);
     const items = (arc && Array.isArray(arc.items)) ? arc.items : [];
     if (!items.length) { body.appendChild(el('p', 'muted', `The ${cfg.name} archive is empty.`)); return; }
 
@@ -2204,7 +2388,9 @@ img { display: block; max-width: 100%; }
     const state = { q: '', source: '', shown: PAGE };
     const nf = new Intl.NumberFormat('en-GB');
 
-    body.appendChild(el('div', 'page-age', `${nf.format(arc.count || items.length)} items \u00b7 ${nf.format(arc.words || 0)} words \u00b7 full text \u00b7 private research copy`));
+    const header = cfg.header !== undefined ? cfg.header
+      : `${nf.format(arc.count || items.length)} items \u00b7 ${nf.format(arc.words || 0)} words \u00b7 full text \u00b7 private research copy`;
+    if (header) body.appendChild(el('div', 'page-age', header));
 
     const bar = el('div', 'cyv-bar');
     const input = document.createElement('input');
@@ -2230,7 +2416,7 @@ img { display: block; max-width: 100%; }
       chips.appendChild(c);
       return c;
     });
-    bar.appendChild(chips);
+    if (sources.length > 1) bar.appendChild(chips);
     body.appendChild(bar);
 
     const count = el('div', 'cyv-count');
@@ -2308,7 +2494,10 @@ img { display: block; max-width: 100%; }
       det.className = 'cyv-item';
       const sum = document.createElement('summary');
       sum.className = 'cyv-sum';
-      sum.appendChild(el('div', 'cyv-meta', `${cyvDateLabel(item)} \u00b7 ${item.tag || item.source}`));
+      const meta = item.label !== undefined
+        ? [item.label, item.tag].filter(Boolean).join(' \u00b7 ')
+        : `${cyvDateLabel(item)} \u00b7 ${item.tag || item.source}`;
+      if (meta) sum.appendChild(el('div', 'cyv-meta', meta));
       const t = el('div', 'cyv-title');
       cyvAppendMarked(t, item.title, cyvRanges(item.title, terms));
       sum.appendChild(t);
@@ -2329,7 +2518,7 @@ img { display: block; max-width: 100%; }
       clear(list);
       count.textContent = terms.length
         ? `${nf.format(hits.length)} ${hits.length === 1 ? 'match' : 'matches'}`
-        : `${nf.format(hits.length)} ${hits.length === 1 ? 'item' : 'items'}, newest first`;
+        : `${nf.format(hits.length)} ${hits.length === 1 ? 'item' : 'items'}, ${cfg.order || 'newest first'}`;
       if (!hits.length) { list.appendChild(el('p', 'muted', 'Nothing matches. Try fewer or shorter words.')); return; }
       const slice = hits.slice(0, state.shown);
       for (const h of slice) list.appendChild(row(h, terms));
@@ -2921,9 +3110,10 @@ img { display: block; max-width: 100%; }
     if (manifest.lib_version && S.library && libIsNewer(manifest.lib_version, S.library.lib_version)) {
       banner('warn', `A newer library (${manifest.lib_version}) is available.`, 'Update', async () => {
         try {
-          const bytes = await refreshCiphertext();
-          if (!bytes || !S.passphrase) { location.reload(); return; }
-          const { index, blobRegion } = await openContainer(bytes, S.passphrase);
+          const fresh = await refreshCiphertext();
+          if (!fresh || !S.passphrase) { location.reload(); return; }
+          const { index, blobRegion } = await openContainer(fresh.bytes, S.passphrase);
+          await promoteCiphertext(fresh);
           for (const url of S.covers) URL.revokeObjectURL(url);
           mountLibrary(index, blobRegion);
           clear($('#banners'));
@@ -2976,60 +3166,9 @@ img { display: block; max-width: 100%; }
 
     $('#sort').addEventListener('change', (e) => { S.sort = e.target.value; applyFilters(); });
     $('#topics').addEventListener('click', () => openSheet('Topics', topicsSheet));
-    const relAge = (iso) => {
-      const days = Math.floor((Date.now() - new Date(iso + 'T00:00:00').getTime()) / 86400000);
-      if (isNaN(days)) return '';
-      if (days <= 0) return 'today';
-      if (days === 1) return 'yesterday';
-      if (days < 45) return `${days} days ago`;
-      const months = Math.round(days / 30.44);
-      if (months < 18) return `${months} months ago`;
-      return `${Math.round(days / 365.25)} years ago`;
-    };
-    const fmtDate = (iso) => {
-      const d = new Date(iso + 'T00:00:00');
-      return isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
-    };
-    const renderPage = (body, page) => {
-      if (page && page.date) {
-        const age = el('div', 'page-age');
-        age.appendChild(document.createTextNode(`Information dated ${fmtDate(page.date)} · ${relAge(page.date)}`));
-        body.appendChild(age);
-      }
-      const wrap = el('div', 'mdpage');
-      renderMarkdownInto(wrap, page && page.markdown);
-      body.appendChild(wrap);
-    };
-    $('#quotes').addEventListener('click', () => openSheet('Quotes', (body) => renderPage(body, S.library && S.library.pages && S.library.pages.quotes)));
-    $('#radar').addEventListener('click', () => openSheet('Research Radar', (body) => {
-      const entries = S.library && S.library.pages && S.library.pages.research;
-      if (Array.isArray(entries) && entries.length) {
-        const e0 = entries[0];
-        if (e0 && e0.date) {
-          const days = Math.floor((Date.now() - new Date(`${e0.date}T00:00:00`).getTime()) / 86400000);
-          const rel = days <= 0 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
-          const cap = el('div', 'page-age');
-          cap.appendChild(document.createTextNode(`Latest radar ${e0.label} · ${rel}`));
-          body.appendChild(cap);
-        }
-        entries.forEach((e, i) => {
-          const d = document.createElement('details');
-          d.className = 'mb-entry';
-          if (i === 0) d.open = true;
-          const s = document.createElement('summary');
-          s.className = 'mb-date';
-          s.textContent = e.label || e.date;
-          d.appendChild(s);
-          const wrap = el('div', 'mdpage');
-          renderMarkdownInto(wrap, e.markdown);
-          d.appendChild(wrap);
-          body.appendChild(d);
-        });
-      } else {
-        renderPage(body, S.library && S.library.pages && S.library.pages.summary);
-      }
-    }));
-    $('#king').addEventListener('click', () => openSheet('Reputation Scan', (body) => renderPage(body, S.library && S.library.pages && S.library.pages.reputation)));
+    $('#quotes').addEventListener('click', () => openSheet('Quotes', openQuotes));
+    $('#radar').addEventListener('click', () => openSheet('Research Radar', openRadar));
+    $('#king').addEventListener('click', () => openSheet('Reputation Scan', openReputation));
     $('#morning').addEventListener('click', () => openSheet('Morning Brief', (body) => {
       const entries = S.library && S.library.pages && S.library.pages.morningbrief;
       if (Array.isArray(entries) && entries.length) {
@@ -3070,12 +3209,14 @@ img { display: block; max-width: 100%; }
       try { localStorage.setItem('ah-theme', isDark ? 'light' : 'dark'); } catch { /* private mode */ }
     });
 
-    // Auto-lock on inactivity and when the app goes to the background.
+    // Auto-lock on inactivity, and on return after time in the background.
+    // Capture phase, so scrolling inside the reader and sheets counts too.
     for (const evt of ['pointerdown', 'keydown', 'scroll']) {
-      window.addEventListener(evt, armAutoLock, { passive: true });
+      window.addEventListener(evt, () => { if (hiddenAt === null) armAutoLock(); }, { passive: true, capture: true });
     }
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') armAutoLock();
+      if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+      else lockIfStale();
     });
 
     document.addEventListener('keydown', (e) => {

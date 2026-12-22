@@ -14,8 +14,10 @@
    ========================================================================== */
 'use strict';
 
-const VERSION = '1.28';
+const VERSION = '1.29';
 const CACHE = `abstract-hub-shell-v${VERSION}`;
+// Longest a launch waits for the network before using the cached app.
+const NETWORK_WAIT_MS = 3000;
 
 /* The shell. Everything needed to boot to the lock screen offline. */
 const SHELL = ['./', './index.html', './manifest.json', './icon.png'];
@@ -54,23 +56,29 @@ self.addEventListener('fetch', (event) => {
     || url.pathname.endsWith('/');
 
   if (isNavigation) {
-    /* Network-first for the app shell: when online, always load the newest
-       index.html so a published update lands the moment the app is reopened
-       (no more stuck-on-an-old-version). Falls back to the cached shell when
-       offline, so airborne reading still boots with no network. */
+    /* Network-first for the app shell, so a published update lands when the app
+       is reopened. Offline, on a server error or after NETWORK_WAIT_MS, the
+       cached shell boots instead and the download finishes behind it. */
+    const network = fetch(request).then(async (fresh) => {
+      if (fresh && fresh.ok && fresh.type === 'basic') {
+        const cache = await caches.open(CACHE);
+        await cache.put('./index.html', fresh.clone()).catch(() => {});
+      }
+      return fresh;
+    }).catch(() => null);
+    event.waitUntil(network);
+
     event.respondWith((async () => {
       const cache = await caches.open(CACHE);
-      try {
-        const fresh = await fetch(request);
-        if (fresh && fresh.ok && fresh.type === 'basic') {
-          cache.put('./index.html', fresh.clone()).catch(() => {});
-        }
-        return fresh;
-      } catch {
-        return (await cache.match('./index.html'))
-          || (await cache.match(request, { ignoreSearch: true }))
-          || new Response('Offline', { status: 503, statusText: 'Offline' });
-      }
+      const cached = (await cache.match('./index.html'))
+        || (await cache.match(request, { ignoreSearch: true }));
+      const offline = () => new Response('Offline', { status: 503, statusText: 'Offline' });
+      if (!cached) return (await network) || offline();
+
+      const fresh = await Promise.race([
+        network, new Promise((r) => setTimeout(r, NETWORK_WAIT_MS, null)),
+      ]);
+      return fresh && fresh.status < 500 ? fresh : cached;
     })());
     return;
   }
