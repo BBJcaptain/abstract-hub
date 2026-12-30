@@ -14,7 +14,7 @@
    ========================================================================== */
 'use strict';
 
-const VERSION = '1.29';
+const VERSION = '1.30';
 const CACHE = `abstract-hub-shell-v${VERSION}`;
 // Longest a launch waits for the network before using the cached app.
 const NETWORK_WAIT_MS = 3000;
